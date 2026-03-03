@@ -1,0 +1,220 @@
+services:
+  # ===========================================
+  # DATABASES
+  # ===========================================
+  postgres:
+    image: postgres:15-alpine
+    container_name: medicare-postgres
+    environment:
+      POSTGRES_USER: medicare
+      POSTGRES_PASSWORD: medicare_secret
+      POSTGRES_DB: medicare_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init-scripts:/docker-entrypoint-initdb.d
+    networks:
+      - medicare-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U medicare"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  mongodb:
+    image: mongo:7
+    container_name: medicare-mongodb
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: medicare
+      MONGO_INITDB_ROOT_PASSWORD: medicare_secret
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodb_data:/data/db
+    networks:
+      - medicare-network
+
+  # ===========================================
+  # CACHE & MESSAGE BROKER
+  # ===========================================
+  redis:
+    image: redis:7-alpine
+    container_name: medicare-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    networks:
+      - medicare-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: medicare-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: medicare
+      RABBITMQ_DEFAULT_PASS: medicare_secret
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    networks:
+      - medicare-network
+    healthcheck:
+      test: rabbitmq-diagnostics -q ping
+      interval: 30s
+      timeout: 30s
+      retries: 3
+
+  # ===========================================
+  # MICROSERVICES
+  # ===========================================
+  api-gateway:
+    build:
+      context: ./services/api-gateway
+      dockerfile: Dockerfile
+    container_name: medicare-api-gateway
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=development
+      - PORT=3000
+      - AUTH_SERVICE_URL=http://auth-service:3001
+      - DOCTOR_SERVICE_URL=http://doctor-service:3002
+      - APPOINTMENT_SERVICE_URL=http://appointment-service:3003
+      - JWT_SECRET=medicare_jwt_super_secret_key_2026
+      - REDIS_URL=redis://redis:6379
+    depends_on:
+      - redis
+      - auth-service
+      - doctor-service
+      - appointment-service
+    networks:
+      - medicare-network
+
+  auth-service:
+    build:
+      context: ./services/auth-service
+      dockerfile: Dockerfile
+    container_name: medicare-auth-service
+    ports:
+      - "3001:3001"
+    environment:
+      - NODE_ENV=development
+      - PORT=3001
+      - DATABASE_URL=postgresql://medicare:medicare_secret@postgres:5432/medicare_db
+      - JWT_SECRET=medicare_jwt_super_secret_key_2026
+      - JWT_EXPIRES_IN=7d
+      - REDIS_URL=redis://redis:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - medicare-network
+
+  doctor-service:
+    build:
+      context: ./services/doctor-service
+      dockerfile: Dockerfile
+    container_name: medicare-doctor-service
+    ports:
+      - "3002:3002"
+    environment:
+      - NODE_ENV=development
+      - PORT=3002
+      - DATABASE_URL=postgresql://medicare:medicare_secret@postgres:5432/medicare_db
+      - REDIS_URL=redis://redis:6379
+      - CACHE_TTL=300
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - medicare-network
+
+  appointment-service:
+    build:
+      context: ./services/appointment-service
+      dockerfile: Dockerfile
+    container_name: medicare-appointment-service
+    ports:
+      - "3003:3003"
+    environment:
+      - NODE_ENV=development
+      - PORT=3003
+      - DATABASE_URL=postgresql://medicare:medicare_secret@postgres:5432/medicare_db
+      - REDIS_URL=redis://redis:6379
+      - RABBITMQ_URL=amqp://medicare:medicare_secret@rabbitmq:5672
+      - DOCTOR_SERVICE_URL=http://doctor-service:3002
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - medicare-network
+
+  notification-service:
+    build:
+      context: ./services/notification-service
+      dockerfile: Dockerfile
+    container_name: medicare-notification-service
+    ports:
+      - "3004:3004"
+    environment:
+      - NODE_ENV=development
+      - PORT=3004
+      - MONGODB_URL=mongodb://medicare:medicare_secret@mongodb:27017/notifications?authSource=admin
+      - RABBITMQ_URL=amqp://medicare:medicare_secret@rabbitmq:5672
+      - SMTP_HOST=smtp.example.com
+      - SMTP_PORT=587
+      - SMTP_USER=notifications@medicare.com
+      - SMTP_PASS=smtp_password
+      - SMS_API_KEY=your_sms_api_key
+    depends_on:
+      - mongodb
+      - rabbitmq
+    networks:
+      - medicare-network
+
+  # ===========================================
+  # FRONTEND
+  # ===========================================
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: medicare-frontend
+    ports:
+      - "5173:5173"
+    environment:
+      - VITE_API_URL=http://localhost:3000/api
+    depends_on:
+      - api-gateway
+    networks:
+      - medicare-network
+
+# ===========================================
+# VOLUMES & NETWORKS
+# ===========================================
+volumes:
+  postgres_data:
+  mongodb_data:
+  redis_data:
+  rabbitmq_data:
+
+networks:
+  medicare-network:
+    driver: bridge
